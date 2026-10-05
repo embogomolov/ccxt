@@ -1804,6 +1804,14 @@
                 ]
             },
             {
+                "description": "История linear swap с идентификаторами исполнений",
+                "method": "fetchMyTrades",
+                "url": "https://open-api.bingx.com/openApi/swap/v2/trade/fillHistory?endTs=1791201029927&pageIndex=1&pageSize=1000&startTs=1790596229926&symbol=LTC-USDT&timestamp=1791201029926&signature=placeholder",
+                "input": [
+                    "LTC/USDT:USDT"
+                ]
+            },
+            {
                 "description": "Inverse swap fetch my trades with an orderId parameter",
                 "method": "fetchMyTrades",
                 "url": "https://open-api.bingx.com/openApi/cswap/v1/trade/allFillOrders?orderId=1817441228670648320&timestamp=1722148745974&signature=a926e3297d82ba03838a706b1b8827677065edab600277afe7256e3e43d83d05",
