@@ -32,6 +32,10 @@ const bunHasNativePing = isBun && (typeof (globalThis as any).WebSocket !== 'und
 const hasPing = usesNodeWsPackage || bunHasNativePing;
 
 export default class Client {
+    subscriptionTasks: Dictionary<Promise<void>> = {}
+    pendingSubscriptionTasks: Set<Promise<void>> = new Set ()
+    subscriptionsStopped = false
+    subscriptionClosed: FutureInterface = Future ()
     connected: Promise<any>
 
     // @ts-ignore: 2564
@@ -127,6 +131,7 @@ export default class Client {
         Object.assign (this, deepExtend (defaults, config))
         // connection-related Future
         this.connected = Future ()
+        this.subscriptionClosed.catch (() => {});
     }
 
     reusableFuture (messageHash: string): FutureInterface {
@@ -307,6 +312,11 @@ export default class Client {
         }
     }
 
+    stopSubscriptions (error: any): void {
+        this.subscriptionsStopped = true;
+        this.subscriptionClosed.reject (error);
+    }
+
     onError (error: any): void {
         if (this.verbose) {
             this.log (new Date (), 'onError', error.message, '|', this.url)
@@ -316,12 +326,14 @@ export default class Client {
             error = new NetworkError (error.message)
         }
         this.error = error
+        this.stopSubscriptions (error);
         this.reset (this.error)
         this.onErrorCallback (this, this.error)
     }
 
     /* eslint-disable no-shadow */
     onClose (event: any): void {
+        this.stopSubscriptions (this.error || new NetworkError ('WebSocket connection is closed'));
         if (this.verbose) {
             this.log (new Date (), 'onClose', event, '|', this.url)
         }

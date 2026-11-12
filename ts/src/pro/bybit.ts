@@ -1365,21 +1365,7 @@ export default class bybit extends bybitRest {
         }
     }
 
-    /**
-     * @method
-     * @name bybit#watchMyTrades
-     * @description watches information on multiple trades made by the user
-     * @see https://bybit-exchange.github.io/docs/v5/websocket/private/execution
-     * @see https://bybit-exchange.github.io/docs/v5/websocket/private/fast-execution
-     * @param {string} symbol unified market symbol of the market orders were made in
-     * @param {int} [since] the earliest time in ms to fetch orders for
-     * @param {int} [limit] the maximum number of order structures to retrieve
-     * @param {object} [params] extra parameters specific to the exchange API endpoint
-     * @param {boolean} [params.unifiedMargin] use unified margin account
-     * @param {boolean} [params.executionFast] use fast execution
-     * @returns {object[]} a list of [order structures]{@link https://docs.ccxt.com/?id=order-structure}
-     */
-    override async watchMyTrades (symbol: Str = undefined, since: Int = undefined, limit: Int = undefined, params: Dict = {}): Promise<Trade[]> {
+    override async prepareMyTradesSubscription (symbol: Str = undefined, params: Dict = {}): Promise<Dict> {
         const method = 'watchMyTrades';
         let messageHash = 'myTrades';
         if (this.markets === undefined) {
@@ -1403,7 +1389,27 @@ export default class bybit extends bybitRest {
         if (executionFast) {
             topic = 'execution.fast';
         }
-        const trades: ArrayCacheBySymbolById = await this.watchTopics (url, [ messageHash ], [ topic ], paramsExecutionFast);
+        return this.extend (this.prepareTopics (url, [ messageHash ], [ topic ], paramsExecutionFast), { 'symbol': symbolResolved });
+    }
+
+    /**
+     * @method
+     * @name bybit#watchMyTrades
+     * @description watches information on multiple trades made by the user
+     * @see https://bybit-exchange.github.io/docs/v5/websocket/private/execution
+     * @see https://bybit-exchange.github.io/docs/v5/websocket/private/fast-execution
+     * @param {string} symbol unified market symbol of the market orders were made in
+     * @param {int} [since] the earliest time in ms to fetch orders for
+     * @param {int} [limit] the maximum number of order structures to retrieve
+     * @param {object} [params] extra parameters specific to the exchange API endpoint
+     * @param {boolean} [params.unifiedMargin] use unified margin account
+     * @param {boolean} [params.executionFast] use fast execution
+     * @returns {object[]} a list of [order structures]{@link https://docs.ccxt.com/?id=order-structure}
+     */
+    override async watchMyTrades (symbol: Str = undefined, since: Int = undefined, limit: Int = undefined, params: Dict = {}): Promise<Trade[]> {
+        const stream = await this.prepareMyTradesSubscription (symbol, params);
+        const symbolResolved = stream['symbol'];
+        const trades: ArrayCacheBySymbolById = await this.watchMultiple (stream['url'], stream['messageHashes'], stream['message'], stream['subscribeHashes'], stream['subscription']);
         let limitResolved: Int = limit;
         if (this.newUpdates) {
             limitResolved = trades.getLimit (symbolResolved, limit);
@@ -1593,18 +1599,7 @@ export default class bybit extends bybitRest {
         client.resolve (trades, messageHash);
     }
 
-    /**
-     * @method
-     * @name bybit#watchPositions
-     * @see https://bybit-exchange.github.io/docs/v5/websocket/private/position
-     * @description watch all open positions
-     * @param {string[]} [symbols] list of unified market symbols
-     * @param {int} [since] the earliest time in ms to fetch positions for
-     * @param {int} [limit] the maximum number of positions to retrieve
-     * @param {object} params extra parameters specific to the exchange API endpoint
-     * @returns {object[]} a list of [position structure]{@link https://docs.ccxt.com/en/latest/manual.html#position-structure}
-     */
-    override async watchPositions (symbols: Strings = undefined, since: Int = undefined, limit: Int = undefined, params: Dict = {}): Promise<Position[]> {
+    override async preparePositionsSubscription (symbols: Strings = undefined, params: Dict = {}): Promise<Dict> {
         if (this.markets === undefined) {
             await this.loadMarkets ();
         }
@@ -1625,11 +1620,29 @@ export default class bybit extends bybitRest {
         const cache = this.positions;
         const fetchPositionsSnapshot = this.handleOption ('watchPositions', 'fetchPositionsSnapshot', true);
         const awaitPositionsSnapshot = this.handleOption ('watchPositions', 'awaitPositionsSnapshot', true);
-        if ((fetchPositionsSnapshot === true) && (awaitPositionsSnapshot === true) && (cache === undefined)) {
-            const snapshot = await client.future ('fetchPositionsSnapshot');
+        return this.extend (this.prepareTopics (url, [ messageHash ], [ 'position' ], params), { 'symbols': symbolsNormalized, 'cache': cache, 'awaitSnapshot': (fetchPositionsSnapshot === true) && (awaitPositionsSnapshot === true) && (cache === undefined), 'snapshotHash': 'fetchPositionsSnapshot' });
+    }
+
+    /**
+     * @method
+     * @name bybit#watchPositions
+     * @see https://bybit-exchange.github.io/docs/v5/websocket/private/position
+     * @description watch all open positions
+     * @param {string[]} [symbols] list of unified market symbols
+     * @param {int} [since] the earliest time in ms to fetch positions for
+     * @param {int} [limit] the maximum number of positions to retrieve
+     * @param {object} params extra parameters specific to the exchange API endpoint
+     * @returns {object[]} a list of [position structure]{@link https://docs.ccxt.com/en/latest/manual.html#position-structure}
+     */
+    override async watchPositions (symbols: Strings = undefined, since: Int = undefined, limit: Int = undefined, params: Dict = {}): Promise<Position[]> {
+        const stream = await this.preparePositionsSubscription (symbols, params);
+        const symbolsNormalized = stream['symbols'];
+        const cache = stream['cache'];
+        if (stream['awaitSnapshot']) {
+            const snapshot = await this.client (stream['url']).future (stream['snapshotHash']);
             return this.filterBySymbolsSinceLimit (snapshot, symbolsNormalized, since, limit, true);
         }
-        const newPositions = await this.watchTopics (url, [ messageHash ], [ 'position' ], params);
+        const newPositions = await this.watchMultiple (stream['url'], stream['messageHashes'], stream['message'], stream['subscribeHashes'], stream['subscription']);
         if (this.newUpdates) {
             return newPositions;
         }
@@ -1915,18 +1928,7 @@ export default class bybit extends bybitRest {
         });
     }
 
-    /**
-     * @method
-     * @name bybit#watchOrders
-     * @description watches information on multiple orders made by the user
-     * @see https://bybit-exchange.github.io/docs/v5/websocket/private/order
-     * @param {string} symbol unified market symbol of the market orders were made in
-     * @param {int} [since] the earliest time in ms to fetch orders for
-     * @param {int} [limit] the maximum number of order structures to retrieve
-     * @param {object} [params] extra parameters specific to the exchange API endpoint
-     * @returns {object[]} a list of [order structures]{@link https://docs.ccxt.com/?id=order-structure}
-     */
-    override async watchOrders (symbol: Str = undefined, since: Int = undefined, limit: Int = undefined, params: Dict = {}): Promise<Order[]> {
+    override async prepareOrdersSubscription (symbol: Str = undefined, params: Dict = {}): Promise<Dict> {
         if (this.markets === undefined) {
             await this.loadMarkets ();
         }
@@ -1949,7 +1951,24 @@ export default class bybit extends bybitRest {
                 topics.push ('stopOrder');
             }
         }
-        const orders: ArrayCacheBySymbolById = await this.watchTopics (url, [ messageHash ], topics, params);
+        return this.extend (this.prepareTopics (url, [ messageHash ], topics, params), { 'symbol': symbolResolved });
+    }
+
+    /**
+     * @method
+     * @name bybit#watchOrders
+     * @description watches information on multiple orders made by the user
+     * @see https://bybit-exchange.github.io/docs/v5/websocket/private/order
+     * @param {string} symbol unified market symbol of the market orders were made in
+     * @param {int} [since] the earliest time in ms to fetch orders for
+     * @param {int} [limit] the maximum number of order structures to retrieve
+     * @param {object} [params] extra parameters specific to the exchange API endpoint
+     * @returns {object[]} a list of [order structures]{@link https://docs.ccxt.com/?id=order-structure}
+     */
+    override async watchOrders (symbol: Str = undefined, since: Int = undefined, limit: Int = undefined, params: Dict = {}): Promise<Order[]> {
+        const stream = await this.prepareOrdersSubscription (symbol, params);
+        const symbolResolved = stream['symbol'];
+        const orders: ArrayCacheBySymbolById = await this.watchMultiple (stream['url'], stream['messageHashes'], stream['message'], stream['subscribeHashes'], stream['subscription']);
         let limitResolved: Int = limit;
         if (this.newUpdates) {
             limitResolved = orders.getLimit (symbolResolved, limit);
@@ -2442,7 +2461,7 @@ export default class bybit extends bybitRest {
         }
     }
 
-    async watchTopics (url: string, messageHashes: string[], topics: string[], params: Dict = {}) {
+    prepareTopics (url: string, messageHashes: string[], topics: string[], params: Dict = {}) {
         const client = this.client (url);
         const newTopics: string[] = [];
         const topicsLength = topics.length;
@@ -2492,7 +2511,12 @@ export default class bybit extends bybitRest {
                 'topics': newTopics,
             };
         }
-        return await this.watchMultiple (url, messageHashes, message, messageHashes, subscription);
+        return { 'url': url, 'messageHashes': messageHashes, 'message': message, 'subscribeHashes': messageHashes, 'subscription': subscription };
+    }
+
+    async watchTopics (url: string, messageHashes: string[], topics: string[], params: Dict = {}) {
+        const stream = this.prepareTopics (url, messageHashes, topics, params);
+        return await this.watchMultiple (stream['url'], stream['messageHashes'], stream['message'], stream['subscribeHashes'], stream['subscription']);
     }
 
     async unWatchTopics (url: string, topic: string, symbols: Strings, messageHashes: string[], subMessageHashes: string[], topics: string[], params: Dict = {}, subExtension: Dict = {}) {

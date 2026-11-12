@@ -160,6 +160,7 @@ export default class WsClient extends Client {
     }
 
     override close () {
+        this.stopSubscriptions (this.error || new ExchangeClosedByUser ('connection closed by the user'));
         if (this.connection instanceof WebSocketPlatform) {
             if (this.disconnected === undefined) {
                 this.disconnected = Future ();
@@ -167,9 +168,9 @@ export default class WsClient extends Client {
             if (this.connection.readyState === WebSocketPlatform.CLOSED) {
                 // onClose already fired (e.g. a failed tls handshake), nothing left to wait for
                 this.disconnected.resolve (true);
-                return this.disconnected;
+            } else {
+                this.connection.close ();
             }
-            this.connection.close ();
         } else {
             // a client that never dialed has no socket teardown to fire the
             // onClose -> reset -> reject chain, so its pending futures would
@@ -177,7 +178,11 @@ export default class WsClient extends Client {
             // as Client.reset
             this.reset (this.error !== undefined ? this.error : new ExchangeClosedByUser ('connection closed by the user'));
         }
-        return this.disconnected;
+        const completion = Future ();
+        Promise.allSettled (Array.from (this.pendingSubscriptionTasks))
+            .then (() => this.disconnected)
+            .then ((result) => completion.resolve (result), (error) => completion.reject (error));
+        return completion;
     }
 
 }

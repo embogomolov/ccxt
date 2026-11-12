@@ -29,6 +29,10 @@ const bunHasNativePing = isBun && (typeof globalThis.WebSocket !== 'undefined') 
 const hasPing = usesNodeWsPackage || bunHasNativePing;
 export default class Client {
     constructor(url, onMessageCallback, onErrorCallback, onCloseCallback, onConnectedCallback, config = {}) {
+        this.subscriptionTasks = {};
+        this.pendingSubscriptionTasks = new Set();
+        this.subscriptionsStopped = false;
+        this.subscriptionClosed = Future();
         this.verbose = false;
         this.decompressBinary = true;
         const defaults = {
@@ -64,6 +68,7 @@ export default class Client {
         Object.assign(this, deepExtend(defaults, config));
         // connection-related Future
         this.connected = Future();
+        this.subscriptionClosed.catch(() => { });
     }
     reusableFuture(messageHash) {
         // only used in go
@@ -231,6 +236,10 @@ export default class Client {
             this.log(new Date(), 'onPong', '|', this.url);
         }
     }
+    stopSubscriptions(error) {
+        this.subscriptionsStopped = true;
+        this.subscriptionClosed.reject(error);
+    }
     onError(error) {
         if (this.verbose) {
             this.log(new Date(), 'onError', error.message, '|', this.url);
@@ -240,11 +249,13 @@ export default class Client {
             error = new NetworkError(error.message);
         }
         this.error = error;
+        this.stopSubscriptions(error);
         this.reset(this.error);
         this.onErrorCallback(this, this.error);
     }
     /* eslint-disable no-shadow */
     onClose(event) {
+        this.stopSubscriptions(this.error || new NetworkError('WebSocket connection is closed'));
         if (this.verbose) {
             this.log(new Date(), 'onClose', event, '|', this.url);
         }
