@@ -497,7 +497,7 @@ class BaseExchange(SyncExchange):
             return self.handle_binary_message(client, message)
         return self.handle_message(client, message)
 
-    def _subscribe(self, url, client, message, subscribe_hashes, subscription):
+    def _subscribe(self, url, client, message, subscribe_hashes, subscription, ack_hash=None):
         missing = []
         for subscribe_hash in subscribe_hashes or []:
             if subscribe_hash not in client.subscriptions:
@@ -509,22 +509,58 @@ class BaseExchange(SyncExchange):
             selected_session = self.get_socks_proxy_session(socks_proxy)
         connected = client.connected if client.connected.done() else client.connect(selected_session, self.ws_dial_delay(url))
         if missing and message:
+            ack_future = client.future(ack_hash) if ack_hash is not None else None
+
+            def rollback_subscriptions(task_ref):
+                for subscribe_hash in missing:
+                    if client.subscription_tasks.get(subscribe_hash) is task_ref:
+                        client.subscriptions.pop(subscribe_hash, None)
+
             async def send_subscription():
+                current = asyncio.current_task()
                 try:
-                    await asyncio.shield(connected)
-                    if client.retired or self.clients.get(url) is not client:
-                        raise client.error or NetworkError('WebSocket subscription client is closed')
-                    cost = self.safe_value(self.safe_value(self.options, 'ws'), 'cost', 1)
-                    if self.enableRateLimit:
-                        await client.throttle(cost)
-                    if client.retired or self.clients.get(url) is not client:
-                        raise client.error or NetworkError('WebSocket subscription client is closed')
-                    await client.send(message)
+                    shielded_connected = asyncio.shield(connected)
+                    try:
+                        await shielded_connected
+                    except BaseException:
+                        if shielded_connected.done() and not shielded_connected.cancelled():
+                            shielded_connected.exception()
+                        rollback_subscriptions(current)
+                        raise
+                    try:
+                        if client.retired or self.clients.get(url) is not client:
+                            raise client.error or NetworkError('WebSocket subscription client is closed')
+                        cost = self.safe_value(self.safe_value(self.options, 'ws'), 'cost', 1)
+                        if self.enableRateLimit:
+                            await client.throttle(cost)
+                        if client.retired or self.clients.get(url) is not client:
+                            raise client.error or NetworkError('WebSocket subscription client is closed')
+                        await client.send(message)
+                    except Exception as error:
+                        rollback_subscriptions(current)
+                        if not client.retired and self.clients.get(url) is client:
+                            client.on_error(error)
+                        raise
+                    if ack_future is not None:
+                        try:
+                            await ack_future
+                        except Exception as error:
+                            rollback_subscriptions(current)
+                            for subscribe_hash in missing:
+                                if client.rejections.get(subscribe_hash) is error:
+                                    client.rejections.pop(subscribe_hash, None)
+                            raise
                 except asyncio.CancelledError:
+                    rollback_subscriptions(current)
                     raise
-                except Exception as error:
-                    client.on_error(error)
-                    raise
+                finally:
+                    if ack_future is not None:
+                        if not ack_future.done():
+                            ack_future.cancel()
+                        elif not ack_future.cancelled():
+                            ack_future.exception()
+                        if client.futures.get(ack_hash) is ack_future:
+                            client.futures.pop(ack_hash, None)
 
             task = asyncio.ensure_future(send_subscription())
             client.pending_subscription_tasks.add(task)
@@ -533,21 +569,35 @@ class BaseExchange(SyncExchange):
 
             def settled(completed):
                 client.pending_subscription_tasks.discard(completed)
+                failed = completed.cancelled() or (completed.exception() is not None)
                 for subscribe_hash in missing:
                     if client.subscription_tasks.get(subscribe_hash) is completed:
+                        if failed:
+                            client.subscriptions.pop(subscribe_hash, None)
                         del client.subscription_tasks[subscribe_hash]
-                if not completed.cancelled():
-                    completed.exception()
+                if ack_future is not None:
+                    if not ack_future.done():
+                        ack_future.cancel()
+                    elif not ack_future.cancelled():
+                        ack_future.exception()
+                    if client.futures.get(ack_hash) is ack_future:
+                        client.futures.pop(ack_hash, None)
             task.add_done_callback(settled)
         pending = {client.subscription_tasks[subscribe_hash] for subscribe_hash in subscribe_hashes or []
                    if subscribe_hash in client.subscription_tasks}
         return connected, pending
 
-    async def start_subscription(self, url, message=None, subscribe_hashes=None, subscription=None):
+    async def start_subscription(self, url, message=None, subscribe_hashes=None, subscription=None, ack_hash=None):
         self.open()
         client = self.client(url)
-        connected, pending = self._subscribe(url, client, message, subscribe_hashes, subscription)
-        await asyncio.shield(connected)
+        connected, pending = self._subscribe(url, client, message, subscribe_hashes, subscription, ack_hash=ack_hash)
+        shielded_connected = asyncio.shield(connected)
+        try:
+            await shielded_connected
+        except BaseException:
+            if shielded_connected.done() and not shielded_connected.cancelled():
+                shielded_connected.exception()
+            raise
         if pending:
             await asyncio.wait(pending)
             for task in pending:
@@ -560,12 +610,15 @@ class BaseExchange(SyncExchange):
             raise client.error or NetworkError('WebSocket subscription client is closed')
         if client.messageQueueError is not None:
             raise client.messageQueueError
+        for subscribe_hash in subscribe_hashes or []:
+            if subscribe_hash in client.rejections:
+                raise client.rejections.pop(subscribe_hash)
 
     def watch_multiple(self, url, message_hashes, message=None, subscribe_hashes=None, subscription=None):
         self.open()
         client = self.client(url)
         future = Future.race([client.future(message_hash) for message_hash in message_hashes])
-        self._subscribe(url, client, message, subscribe_hashes, subscription)
+        self._subscribe(url, client, message, subscribe_hashes, subscription, ack_hash=None)
         return future
 
     def watch(self, url, message_hash, message=None, subscribe_hash=None, subscription=None):
@@ -576,7 +629,7 @@ class BaseExchange(SyncExchange):
         future = client.future(message_hash)
         if not client.subscriptions.get(subscribe_hash):
             client.subscriptions.pop(subscribe_hash, None)
-        self._subscribe(url, client, message, [subscribe_hash], subscription)
+        self._subscribe(url, client, message, [subscribe_hash], subscription, ack_hash=None)
         return future
 
     def on_connected(self, client, message=None):
@@ -2242,22 +2295,22 @@ class Exchange(BaseExchange):
         raise NotSupported(self.id + ' startOrders() is not supported')
 
     async def start_orders(self, symbol: Str = None, params: dict = {}):
-        stream = await self.prepareOrdersSubscription(symbol, params)
-        return await self.start_subscription(stream['url'], stream['message'], stream['subscribeHashes'], stream['subscription'])
+        stream = await self.prepare_orders_subscription(symbol, params)
+        return await self.start_subscription(stream['url'], stream['message'], stream['subscribeHashes'], stream['subscription'], self.safe_string(stream, 'ackHash'))
 
     async def prepare_my_trades_subscription(self, symbol: Str = None, params: dict = {}):
         raise NotSupported(self.id + ' startMyTrades() is not supported')
 
     async def start_my_trades(self, symbol: Str = None, params: dict = {}):
-        stream = await self.prepareMyTradesSubscription(symbol, params)
-        return await self.start_subscription(stream['url'], stream['message'], stream['subscribeHashes'], stream['subscription'])
+        stream = await self.prepare_my_trades_subscription(symbol, params)
+        return await self.start_subscription(stream['url'], stream['message'], stream['subscribeHashes'], stream['subscription'], self.safe_string(stream, 'ackHash'))
 
     async def prepare_positions_subscription(self, symbols: Strings = None, params: dict = {}):
         raise NotSupported(self.id + ' startPositions() is not supported')
 
     async def start_positions(self, symbols: Strings = None, params: dict = {}):
-        stream = await self.preparePositionsSubscription(symbols, params)
-        return await self.start_subscription(stream['url'], stream['message'], stream['subscribeHashes'], stream['subscription'])
+        stream = await self.prepare_positions_subscription(symbols, params)
+        return await self.start_subscription(stream['url'], stream['message'], stream['subscribeHashes'], stream['subscription'], self.safe_string(stream, 'ackHash'))
 
     async def watch_positions(self, symbols: Strings = None, since: Int = None, limit: Int = None, params: dict = {}):
         raise NotSupported(self.id + ' watchPositions() is not supported yet')

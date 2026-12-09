@@ -4,7 +4,8 @@ import test from 'node:test';
 import Exchange from '../../../base/Exchange.js';
 import WsClient from '../../../base/ws/WsClient.js';
 import { Future, type FutureInterface } from '../../../base/ws/Future.js';
-import { NetworkError } from '../../../base/errors.js';
+import { ExchangeError, NetworkError } from '../../../base/errors.js';
+import bybit from '../../bybit.js';
 
 function harness () {
     const exchange = new Exchange ({ 'enableRateLimit': false });
@@ -330,4 +331,194 @@ test ('Promise normalization preserves thenable observations and settled-input o
     const rejected = Promise.reject (new Error ('rejected'));
     await assert.rejects (Future.raceAsync ([ rejected ]));
     assert.equal (await Future.raceAsync ([ Promise.resolve ('first'), rejected ]), 'first');
+});
+
+test ('connected failure across 3 parallel subscriptions calls client.onError once and avoids unhandled rejections', async () => {
+    const { exchange, client, url } = harness ();
+    const pendingConnect = Future ();
+    client.connected = pendingConnect;
+    client.connect = () => pendingConnect;
+    let onErrorCalls = 0;
+    const originalOnError = client.onError.bind (client);
+    client.onError = (error: any) => {
+        onErrorCalls++;
+        originalOnError (error);
+    };
+    const tasks = [
+        exchange.startSubscription (url, { 'op': 'subscribe', 'req_id': '1' }, [ 'orders' ], undefined, '1'),
+        exchange.startSubscription (url, { 'op': 'subscribe', 'req_id': '2' }, [ 'myTrades' ], undefined, '2'),
+        exchange.startSubscription (url, { 'op': 'subscribe', 'req_id': '3' }, [ 'positions' ], undefined, '3'),
+    ];
+    await nextTurn ();
+    const dialError = new NetworkError ('handshake failed');
+    client.onError (dialError);
+    pendingConnect.reject (dialError);
+    const settled = await Promise.allSettled (tasks);
+    assert.equal (settled.every ((entry) => entry.status === 'rejected' && entry.reason === dialError), true);
+    assert.equal (onErrorCalls, 1);
+    assert.deepEqual (Object.keys (client.subscriptions), []);
+    assert.equal (client.futures['1'], undefined);
+    assert.equal (client.futures['2'], undefined);
+    assert.equal (client.futures['3'], undefined);
+    assert.equal (client.pendingSubscriptionTasks.size, 0);
+});
+
+test ('rollback is owner-scoped, send failure cleans ackFuture, and watch preserves socket on ACK ExchangeError', async () => {
+    // 1. Obsolete task failing on ACK must not roll back a replacement task's subscription
+    const { exchange, client, url } = harness ();
+    const firstEntered = Future ();
+    const secondEntered = Future ();
+    let sendCalls = 0;
+    client.send = (() => {
+        sendCalls++;
+        if (sendCalls === 1) {
+            firstEntered.resolve (true);
+        } else {
+            secondEntered.resolve (true);
+        }
+        return Promise.resolve ();
+    }) as any;
+    const first = exchange.startSubscription (url, { 'op': 'subscribe', 'req_id': 'ack-1' }, [ 'orders' ], { 'id': 'ack-1' }, 'ack-1');
+    await firstEntered;
+    delete client.subscriptions['orders'];
+    const second = exchange.startSubscription (url, { 'op': 'subscribe', 'req_id': 'ack-2' }, [ 'orders' ], { 'id': 'ack-2' }, 'ack-2');
+    await secondEntered;
+    const firstFailure = new ExchangeError ('stale subscribe rejected');
+    client.reject (firstFailure, 'ack-1');
+    await assert.rejects (first, (error) => error === firstFailure);
+    assert.deepEqual (client.subscriptions['orders'], { 'id': 'ack-2' });
+    assert.equal (client.futures['ack-1'], undefined);
+    client.resolve ({ 'ok': true }, 'ack-2');
+    await second;
+    assert.deepEqual (client.subscriptions['orders'], { 'id': 'ack-2' });
+    await client.close ();
+
+    // 2. Send failure rolls back owned subscription, notifies client.onError once, and cleans ackFuture
+    const sendHarness = harness ();
+    const sendGate = Future ();
+    const sendStarted = Future ();
+    sendHarness.client.send = (() => {
+        sendStarted.resolve (true);
+        return sendGate;
+    }) as any;
+    let sendOnErrorCalls = 0;
+    const originalSendOnError = sendHarness.client.onError.bind (sendHarness.client);
+    sendHarness.client.onError = (error: any) => {
+        sendOnErrorCalls++;
+        originalSendOnError (error);
+    };
+    const failingSend = sendHarness.exchange.startSubscription (sendHarness.url, { 'op': 'subscribe', 'req_id': 'ack-send' }, [ 'orders' ], { 'id': 'ack-send' }, 'ack-send');
+    await sendStarted;
+    const sendFailure = new NetworkError ('send failed');
+    sendHarness.client.reject (sendFailure, 'ack-send');
+    sendGate.reject (sendFailure);
+    await assert.rejects (failingSend, (error) => error === sendFailure);
+    assert.equal (sendOnErrorCalls, 1);
+    assert.equal ('orders' in sendHarness.client.subscriptions, false);
+    assert.equal (sendHarness.client.futures['ack-send'], undefined);
+    await sendHarness.client.close ();
+
+    // 3. watch attached to an in-flight ACK-backed subscription must not call client.onError on ExchangeError
+    const ackHarness = harness ();
+    const ackEntered = Future ();
+    ackHarness.client.send = (() => {
+        ackEntered.resolve (true);
+        return Promise.resolve ();
+    }) as any;
+    let ackOnErrorCalls = 0;
+    const ackOriginalOnError = ackHarness.client.onError.bind (ackHarness.client);
+    ackHarness.client.onError = (error: any) => {
+        ackOnErrorCalls++;
+        ackOriginalOnError (error);
+    };
+    const startPromise = ackHarness.exchange.startSubscription (ackHarness.url, { 'op': 'subscribe', 'req_id': 'ack-err' }, [ 'orders' ], { 'id': 'ack-err' }, 'ack-err');
+    const watchPromise = ackHarness.exchange.watch (ackHarness.url, 'orders', { 'op': 'subscribe', 'req_id': 'ack-err' }, 'orders', { 'id': 'ack-err' });
+    await ackEntered;
+    const exchangeFailure = new ExchangeError ('invalid topic');
+    ackHarness.client.reject (exchangeFailure, 'ack-err');
+    await assert.rejects (startPromise, (error) => error === exchangeFailure);
+    await assert.rejects (watchPromise, (error) => error === exchangeFailure);
+    assert.equal (ackOnErrorCalls, 0);
+    assert.equal (ackHarness.client.subscriptionsStopped, false);
+    assert.equal (ackHarness.exchange.clients[ackHarness.url], ackHarness.client);
+    await ackHarness.client.close ();
+});
+
+test ('startSubscription consumes and clears client.rejections', async () => {
+    const { exchange, client, url } = harness ();
+    const stickyError = new ExchangeError ('rejected before start');
+    client.rejections['orders'] = stickyError;
+    await assert.rejects (exchange.startSubscription (url, undefined, [ 'orders' ]), (error) => error === stickyError);
+    assert.equal ('orders' in client.rejections, false);
+    await exchange.startSubscription (url, undefined, [ 'orders' ]);
+    await client.close ();
+});
+
+test ('bybit startOrders waits for req_id ACK, shares parallel ACK, is idempotent, and preserves socket on failure', async () => {
+    const exchange = new bybit ({ 'enableRateLimit': false });
+    exchange.markets = {};
+    const url = 'wss://example.invalid/private';
+    exchange.authenticate = async () => {};
+    exchange.getUrlByMarketType = async () => url;
+    exchange.getPrivateType = () => 'unified';
+    const noop = () => {};
+    const client = new WsClient (url, exchange.handleMessage.bind (exchange), exchange.onError.bind (exchange), exchange.onClose.bind (exchange), noop);
+    const connected = Future ();
+    connected.resolve (url);
+    client.connected = connected;
+    client.connect = () => connected;
+    const sent: any[] = [];
+    let sendSignal = Future ();
+    client.send = (async (message: any) => {
+        sent.push (message);
+        sendSignal.resolve (true);
+    }) as any;
+    exchange.clients[url] = client as any;
+    try {
+        const first = exchange.startOrders ();
+        const second = exchange.startOrders ();
+        await sendSignal;
+        await nextTurn ();
+        assert.equal (sent.length, 1);
+        let firstSettled = false;
+        first.then (() => { firstSettled = true; }, () => { firstSettled = true; });
+        await nextTurn ();
+        assert.equal (firstSettled, false);
+        const reqId = String (sent[0]['req_id']);
+        exchange.handleMessage (client, { 'op': 'subscribe', 'success': true, 'req_id': reqId });
+        await Promise.all ([ first, second ]);
+        assert.equal (client.futures[reqId], undefined);
+        // Repeated startOrders is idempotent
+        await exchange.startOrders ();
+        assert.equal (sent.length, 1);
+
+        // Rejected subscribe ACK raises ExchangeError without closing socket and clears rejections
+        sendSignal = Future ();
+        const rejectedStart = exchange.startMyTrades ();
+        await sendSignal;
+        const rejectedReqId = String (sent[sent.length - 1]['req_id']);
+        exchange.handleMessage (client, {
+            'op': 'subscribe',
+            'success': false,
+            'req_id': rejectedReqId,
+            'ret_msg': 'invalid topic',
+        });
+        await assert.rejects (rejectedStart, ExchangeError);
+        assert.equal (client.subscriptionsStopped, false);
+        assert.equal (exchange.clients[url], client);
+        assert.equal ('myTrades' in client.subscriptions, false);
+        assert.equal ('myTrades' in client.rejections, false);
+        assert.equal (client.futures[rejectedReqId], undefined);
+
+        // Subsequent retry on the same live socket succeeds
+        sendSignal = Future ();
+        const retryStart = exchange.startMyTrades ();
+        await sendSignal;
+        const retryReqId = String (sent[sent.length - 1]['req_id']);
+        exchange.handleMessage (client, { 'op': 'subscribe', 'success': true, 'req_id': retryReqId });
+        await retryStart;
+        assert.equal ('myTrades' in client.subscriptions, true);
+    } finally {
+        await exchange.close ();
+    }
 });

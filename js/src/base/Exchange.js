@@ -1526,7 +1526,7 @@ export class BaseExchange {
         const jittered = this.parseToInt(delay * (0.8 + (jitterMillis / 2500))); // 0.8x .. 1.2x
         return Math.min(jittered, maxDelay); // the ceiling holds regardless of jitter
     }
-    scheduleSubscription(client, url, message, subscribeHashes, subscription, backoffDelay) {
+    scheduleSubscription(client, url, message, subscribeHashes, subscription, backoffDelay, ackHash = undefined, notifyOnSendError = true) {
         const missing = [];
         for (const subscribeHash of subscribeHashes || []) {
             if (client.subscriptions[subscribeHash] === undefined) {
@@ -1536,27 +1536,68 @@ export class BaseExchange {
         }
         const connected = client.connect(backoffDelay);
         const pending = new Set();
-        if ((message !== undefined) && (message !== null) && ((subscribeHashes === undefined) || missing.length > 0)) {
-            const operation = (async () => {
-                try {
-                    await Future.raceAsync([connected, client.subscriptionClosed]);
-                    if (client.subscriptionsStopped || this.clients[url] !== client) {
-                        throw client.error || new NetworkError('WebSocket subscription client is closed');
-                    }
-                    const cost = this.safeValue(this.safeValue(this.options, 'ws'), 'cost', 1);
-                    if (this.enableRateLimit && client.throttle !== undefined) {
-                        await Future.raceAsync([client.throttle(cost), client.subscriptionClosed]);
-                    }
-                    if (client.subscriptionsStopped || this.clients[url] !== client) {
-                        throw client.error || new NetworkError('WebSocket subscription client is closed');
-                    }
-                    await Future.raceAsync([client.send(message), client.subscriptionClosed]);
-                }
-                catch (error) {
-                    for (const subscribeHash of missing) {
+        const shouldSend = (message !== undefined) && (message !== null) && ((subscribeHashes === undefined) || (missing.length > 0));
+        if (shouldSend) {
+            const ackFuture = (ackHash !== undefined) ? client.future(ackHash) : undefined;
+            if (ackFuture !== undefined) {
+                ackFuture.catch(() => { });
+            }
+            let operation;
+            const rollbackMissing = () => {
+                for (const subscribeHash of missing) {
+                    if (client.subscriptionTasks[subscribeHash] === operation) {
                         delete client.subscriptions[subscribeHash];
                     }
-                    throw error;
+                }
+            };
+            operation = (async () => {
+                try {
+                    try {
+                        await Future.raceAsync([connected, client.subscriptionClosed]);
+                    }
+                    catch (error) {
+                        rollbackMissing();
+                        throw error;
+                    }
+                    try {
+                        if (client.subscriptionsStopped || this.clients[url] !== client) {
+                            throw client.error || new NetworkError('WebSocket subscription client is closed');
+                        }
+                        const cost = this.safeValue(this.safeValue(this.options, 'ws'), 'cost', 1);
+                        if (this.enableRateLimit && client.throttle !== undefined) {
+                            await Future.raceAsync([client.throttle(cost), client.subscriptionClosed]);
+                        }
+                        if (client.subscriptionsStopped || this.clients[url] !== client) {
+                            throw client.error || new NetworkError('WebSocket subscription client is closed');
+                        }
+                        await Future.raceAsync([client.send(message), client.subscriptionClosed]);
+                    }
+                    catch (error) {
+                        rollbackMissing();
+                        if (notifyOnSendError && !client.subscriptionsStopped && (this.clients[url] === client)) {
+                            client.onError(error);
+                        }
+                        throw error;
+                    }
+                    if (ackFuture !== undefined) {
+                        try {
+                            await Future.raceAsync([ackFuture, client.subscriptionClosed]);
+                        }
+                        catch (error) {
+                            rollbackMissing();
+                            for (const subscribeHash of missing) {
+                                if (client.rejections[subscribeHash] === error) {
+                                    delete client.rejections[subscribeHash];
+                                }
+                            }
+                            throw error;
+                        }
+                    }
+                }
+                finally {
+                    if ((ackFuture !== undefined) && (ackHash !== undefined) && (client.futures[ackHash] === ackFuture)) {
+                        delete client.futures[ackHash];
+                    }
                 }
             })();
             client.pendingSubscriptionTasks.add(operation);
@@ -1574,6 +1615,15 @@ export class BaseExchange {
             };
             operation.then(settled, settled);
         }
+        else if (missing.length > 0) {
+            connected.catch(() => {
+                for (const subscribeHash of missing) {
+                    if (client.subscriptionTasks[subscribeHash] === undefined) {
+                        delete client.subscriptions[subscribeHash];
+                    }
+                }
+            });
+        }
         for (const subscribeHash of subscribeHashes || []) {
             const operation = client.subscriptionTasks[subscribeHash];
             if (operation !== undefined) {
@@ -1582,15 +1632,22 @@ export class BaseExchange {
         }
         return { connected, 'pending': Array.from(pending) };
     }
-    async startSubscription(url, message = undefined, subscribeHashes = undefined, subscription = undefined) {
+    async startSubscription(url, message = undefined, subscribeHashes = undefined, subscription = undefined, ackHash = undefined) {
         const clientExisted = (url in this.clients);
         const client = this.client(url);
         const backoffDelay = clientExisted ? 0 : this.calculateWsBackoffDelay(url);
-        const started = this.scheduleSubscription(client, url, message, subscribeHashes, subscription, backoffDelay);
+        const started = this.scheduleSubscription(client, url, message, subscribeHashes, subscription, backoffDelay, ackHash, true);
         await Future.raceAsync([started.connected, client.subscriptionClosed]);
         await Promise.all(started.pending);
         if (client.subscriptionsStopped || this.clients[url] !== client) {
             throw client.error || new NetworkError('WebSocket subscription client is closed');
+        }
+        for (const subscribeHash of subscribeHashes || []) {
+            if (subscribeHash in client.rejections) {
+                const rejection = client.rejections[subscribeHash];
+                delete client.rejections[subscribeHash];
+                throw rejection;
+            }
         }
     }
     watchMultiple(url, messageHashes, message = undefined, subscribeHashes = undefined, subscription = undefined) {
@@ -1600,7 +1657,7 @@ export class BaseExchange {
         const clientExisted = (url in this.clients);
         const client = this.client(url);
         const future = Future.race(messageHashes.map((messageHash) => client.future(messageHash)));
-        const started = this.scheduleSubscription(client, url, message, subscribeHashes, subscription, clientExisted ? 0 : this.calculateWsBackoffDelay(url));
+        const started = this.scheduleSubscription(client, url, message, subscribeHashes, subscription, clientExisted ? 0 : this.calculateWsBackoffDelay(url), undefined, false);
         started.connected.catch((error) => future.reject(error));
         for (const operation of started.pending) {
             operation.catch((error) => future.reject(error));
@@ -1620,20 +1677,10 @@ export class BaseExchange {
             return client.futures[messageHash];
         }
         const future = client.future(messageHash);
-        const started = this.scheduleSubscription(client, url, message, [subscribeHash], subscription, clientExisted ? 0 : this.calculateWsBackoffDelay(url));
-        started.connected.catch((error) => {
-            delete client.subscriptions[subscribeHash];
-            future.reject(error);
-        });
+        const started = this.scheduleSubscription(client, url, message, [subscribeHash], subscription, clientExisted ? 0 : this.calculateWsBackoffDelay(url), undefined, true);
+        started.connected.catch((error) => future.reject(error));
         for (const operation of started.pending) {
-            operation.catch((error) => {
-                if (!client.subscriptionsStopped) {
-                    client.onError(error);
-                }
-                else {
-                    future.reject(error);
-                }
-            });
+            operation.catch((error) => future.reject(error));
         }
         return future;
     }
@@ -9451,21 +9498,21 @@ export default class Exchange extends BaseExchange {
     }
     async startOrders(symbol = undefined, params = {}) {
         const stream = await this.prepareOrdersSubscription(symbol, params);
-        return await this.startSubscription(stream['url'], stream['message'], stream['subscribeHashes'], stream['subscription']);
+        return await this.startSubscription(stream['url'], stream['message'], stream['subscribeHashes'], stream['subscription'], this.safeString(stream, 'ackHash'));
     }
     async prepareMyTradesSubscription(symbol = undefined, params = {}) {
         throw new NotSupported(this.id + ' startMyTrades() is not supported');
     }
     async startMyTrades(symbol = undefined, params = {}) {
         const stream = await this.prepareMyTradesSubscription(symbol, params);
-        return await this.startSubscription(stream['url'], stream['message'], stream['subscribeHashes'], stream['subscription']);
+        return await this.startSubscription(stream['url'], stream['message'], stream['subscribeHashes'], stream['subscription'], this.safeString(stream, 'ackHash'));
     }
     async preparePositionsSubscription(symbols = undefined, params = {}) {
         throw new NotSupported(this.id + ' startPositions() is not supported');
     }
     async startPositions(symbols = undefined, params = {}) {
         const stream = await this.preparePositionsSubscription(symbols, params);
-        return await this.startSubscription(stream['url'], stream['message'], stream['subscribeHashes'], stream['subscription']);
+        return await this.startSubscription(stream['url'], stream['message'], stream['subscribeHashes'], stream['subscription'], this.safeString(stream, 'ackHash'));
     }
     async watchPositions(symbols = undefined, since = undefined, limit = undefined, params = {}) {
         throw new NotSupported(this.id + ' watchPositions() is not supported yet');

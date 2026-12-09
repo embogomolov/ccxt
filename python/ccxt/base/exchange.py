@@ -8811,22 +8811,19 @@ class Exchange(BaseExchange):
         raise NotSupported(self.id + ' startOrders() is not supported')
 
     def start_orders(self, symbol: Str = None, params: dict = {}):
-        stream = self.prepareOrdersSubscription(symbol, params)
-        return self.start_subscription(stream['url'], stream['message'], stream['subscribeHashes'], stream['subscription'])
+        raise NotSupported(self.id + ' startOrders() is not supported')
 
     def prepare_my_trades_subscription(self, symbol: Str = None, params: dict = {}):
         raise NotSupported(self.id + ' startMyTrades() is not supported')
 
     def start_my_trades(self, symbol: Str = None, params: dict = {}):
-        stream = self.prepareMyTradesSubscription(symbol, params)
-        return self.start_subscription(stream['url'], stream['message'], stream['subscribeHashes'], stream['subscription'])
+        raise NotSupported(self.id + ' startMyTrades() is not supported')
 
     def prepare_positions_subscription(self, symbols: Strings = None, params: dict = {}):
         raise NotSupported(self.id + ' startPositions() is not supported')
 
     def start_positions(self, symbols: Strings = None, params: dict = {}):
-        stream = self.preparePositionsSubscription(symbols, params)
-        return self.start_subscription(stream['url'], stream['message'], stream['subscribeHashes'], stream['subscription'])
+        raise NotSupported(self.id + ' startPositions() is not supported')
 
     def watch_positions(self, symbols: Strings = None, since: Int = None, limit: Int = None, params: dict = {}):
         raise NotSupported(self.id + ' watchPositions() is not supported yet')

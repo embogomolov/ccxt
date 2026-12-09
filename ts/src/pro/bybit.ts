@@ -2511,7 +2511,7 @@ export default class bybit extends bybitRest {
                 'topics': newTopics,
             };
         }
-        return { 'url': url, 'messageHashes': messageHashes, 'message': message, 'subscribeHashes': messageHashes, 'subscription': subscription };
+        return { 'url': url, 'messageHashes': messageHashes, 'message': message, 'subscribeHashes': messageHashes, 'subscription': subscription, 'ackHash': this.safeString (subscription, 'id') };
     }
 
     async watchTopics (url: string, messageHashes: string[], topics: string[], params: Dict = {}) {
@@ -2837,6 +2837,14 @@ export default class bybit extends bybitRest {
         //        "msg": "Success"
         //    }
         //
+        const op = this.safeString (message, 'op');
+        const success = this.safeBool (message, 'success');
+        if ((op === 'subscribe') && (success === true)) {
+            const reqId = this.safeString (message, 'req_id');
+            if (reqId !== undefined) {
+                client.resolve (message, reqId);
+            }
+        }
         return message;
     }
 

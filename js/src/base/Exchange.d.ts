@@ -491,11 +491,11 @@ export declare class BaseExchange {
     ping(client: Client): Dict | Str;
     client(url: Str): WsClient;
     calculateWsBackoffDelay(url: string): number;
-    scheduleSubscription(client: WsClient, url: string, message: any, subscribeHashes: Strings, subscription: any, backoffDelay: number): {
+    scheduleSubscription(client: WsClient, url: string, message: any, subscribeHashes: Strings, subscription: any, backoffDelay: number, ackHash?: Str, notifyOnSendError?: boolean): {
         connected: Promise<any>;
         pending: Promise<void>[];
     };
-    startSubscription(url: string, message?: any, subscribeHashes?: Strings, subscription?: any): Promise<void>;
+    startSubscription(url: string, message?: any, subscribeHashes?: Strings, subscription?: any, ackHash?: Str): Promise<void>;
     watchMultiple(url: Str, messageHashes: string[], message?: any, subscribeHashes?: Strings, subscription?: any): FutureInterface;
     watch(url: Str, messageHash: Str, message?: any, subscribeHash?: any, subscription?: any): any;
     onConnected(client: any, message?: any): void;

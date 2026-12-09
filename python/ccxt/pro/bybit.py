@@ -2315,7 +2315,7 @@ class bybit(ccxt.async_support.bybit):
                 'id': self.safe_string(message, 'req_id'),
                 'topics': newTopics,
             }
-        return {'url': url, 'messageHashes': messageHashes, 'message': message, 'subscribeHashes': messageHashes, 'subscription': subscription}
+        return {'url': url, 'messageHashes': messageHashes, 'message': message, 'subscribeHashes': messageHashes, 'subscription': subscription, 'ackHash': self.safe_string(subscription, 'id')}
 
     async def watch_topics(self, url: str, messageHashes: list[str], topics: list[str], params: dict = {}):
         stream = self.prepare_topics(url, messageHashes, topics, params)
@@ -2607,6 +2607,12 @@ class bybit(ccxt.async_support.bybit):
         #        "msg": "Success"
         #    }
         #
+        op = self.safe_string(message, 'op')
+        success = self.safe_bool(message, 'success')
+        if (op == 'subscribe') and (success is True):
+            reqId = self.safe_string(message, 'req_id')
+            if reqId is not None:
+                client.resolve(message, reqId)
         return message
 
     def handle_un_subscribe(self, client: Client, message: dict) -> dict:

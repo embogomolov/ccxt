@@ -5,8 +5,9 @@ import sys
 root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 sys.path.append(root)
 
+import ccxt
 import ccxt.pro as ccxtpro
-from ccxt import NetworkError
+from ccxt import ExchangeError, NetworkError, NotSupported
 from ccxt.async_support.base.ws.client import Client
 
 
@@ -250,14 +251,6 @@ async def test_bingx_private_batches(number=float):
     await ordinary.close()
 
 
-if __name__ == '__main__':
-    asyncio.run(test_message_queue())
-    asyncio.run(test_private_stream_batches())
-    asyncio.run(test_message_queue_lifecycle())
-    asyncio.run(test_bingx_private_batches())
-    asyncio.run(test_bingx_private_batches(str))
-
-
 async def test_private_stream_start():
     from ccxt.async_support.base.ws.cache import ArrayCacheBySymbolById
 
@@ -292,6 +285,12 @@ async def test_private_stream_start():
 
             async def send(message):
                 sent.append(message)
+                if owner.id == 'bybit' and isinstance(message, dict) and message.get('op') == 'subscribe':
+                    owner.handle_message(client, {
+                        'op': 'subscribe',
+                        'success': True,
+                        'req_id': str(message['req_id']),
+                    })
             client.send = send
             try:
                 preparation = await getattr(owner, 'prepare_' + suffix + '_subscription')()
@@ -396,3 +395,264 @@ async def test_startup_task_cancelled_before_send_step():
         assert not client.pending_subscription_tasks
     finally:
         await owner.close()
+
+
+async def test_subscription_error_handling_and_rollback():
+    from ccxt.async_support.base.exchange import Exchange
+
+    loop = asyncio.get_running_loop()
+    unhandled = []
+    previous_handler = loop.get_exception_handler()
+
+    def capture_unhandled(current_loop, context):
+        unhandled.append(context)
+
+    loop.set_exception_handler(capture_unhandled)
+    try:
+        # 1. Connected failure across 3 parallel subscriptions with ack_hash calls client.on_error once
+        owner = Exchange({'enableRateLimit': False})
+        client = create_client(hashes=['orders', 'myTrades', 'positions'])
+        owner.clients[client.url] = client
+        on_error_calls = []
+        original_on_error = client.on_error
+
+        def counting_on_error(error):
+            on_error_calls.append(error)
+            original_on_error(error)
+
+        client.on_error = counting_on_error
+        client.connect = lambda session, delay=0: client.connected
+        tasks = [
+            asyncio.create_task(owner.start_subscription(client.url, {'op': 'subscribe', 'id': '1'}, ['orders'], None, '1')),
+            asyncio.create_task(owner.start_subscription(client.url, {'op': 'subscribe', 'id': '2'}, ['myTrades'], None, '2')),
+            asyncio.create_task(owner.start_subscription(client.url, {'op': 'subscribe', 'id': '3'}, ['positions'], None, '3')),
+        ]
+        try:
+            await asyncio.sleep(0)
+            dial_error = NetworkError('handshake failed')
+            client.on_error(dial_error)
+            outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+            if client.pending_subscription_tasks:
+                await asyncio.gather(*list(client.pending_subscription_tasks), return_exceptions=True)
+            assert all(isinstance(outcome, NetworkError) for outcome in outcomes)
+            assert len(on_error_calls) == 1
+            assert not client.subscriptions
+            assert '1' not in client.futures and '2' not in client.futures and '3' not in client.futures
+            assert not client.pending_subscription_tasks
+        finally:
+            await owner.close()
+
+        # 2a. Obsolete task failing on ACK does not roll back a replacement task's subscription
+        owner = Exchange({'enableRateLimit': False})
+        client = create_client(hashes=['orders'])
+        client.connected.resolve(client.url)
+        owner.clients[client.url] = client
+        first_sent = asyncio.Event()
+        second_sent = asyncio.Event()
+        send_calls = 0
+
+        async def ack_send(message):
+            nonlocal send_calls
+            send_calls += 1
+            if send_calls == 1:
+                first_sent.set()
+            else:
+                second_sent.set()
+
+        client.send = ack_send
+        first_task = asyncio.create_task(owner.start_subscription(client.url, {'op': 'subscribe', 'id': 'ack-1'}, ['orders'], {'id': 'ack-1'}, 'ack-1'))
+        try:
+            await asyncio.wait_for(first_sent.wait(), 1)
+            client.subscriptions.pop('orders', None)
+            second_task = asyncio.create_task(owner.start_subscription(client.url, {'op': 'subscribe', 'id': 'ack-2'}, ['orders'], {'id': 'ack-2'}, 'ack-2'))
+            await asyncio.wait_for(second_sent.wait(), 1)
+            stale_error = ExchangeError('stale subscribe rejected')
+            client.reject(stale_error, 'ack-1')
+            first_outcome = (await asyncio.gather(first_task, return_exceptions=True))[0]
+            assert first_outcome is stale_error
+            assert client.subscriptions.get('orders') == {'id': 'ack-2'}
+            assert 'ack-1' not in client.futures
+            client.resolve({'ok': True}, 'ack-2')
+            await asyncio.wait_for(second_task, 1)
+            assert client.subscriptions.get('orders') == {'id': 'ack-2'}
+        finally:
+            await owner.close()
+
+        # 2b. Send error rolls back owned subscription, calls client.on_error once, and swallows rejected ack_future
+        owner = Exchange({'enableRateLimit': False})
+        client = create_client(hashes=['orders'])
+        client.connected.resolve(client.url)
+        owner.clients[client.url] = client
+        send_started = asyncio.Event()
+        send_gate = asyncio.Future()
+        send_on_error_calls = []
+        original_send_on_error = client.on_error
+
+        def counting_send_on_error(error):
+            send_on_error_calls.append(error)
+            original_send_on_error(error)
+
+        client.on_error = counting_send_on_error
+
+        async def failing_send(message):
+            send_started.set()
+            await send_gate
+
+        client.send = failing_send
+        send_task = asyncio.create_task(owner.start_subscription(client.url, {'op': 'subscribe', 'id': 'ack-send'}, ['orders'], {'id': 'ack-send'}, 'ack-send'))
+        try:
+            await asyncio.wait_for(send_started.wait(), 1)
+            send_error = NetworkError('send failed')
+            client.reject(send_error, 'ack-send')
+            send_gate.set_exception(send_error)
+            send_outcome = (await asyncio.gather(send_task, return_exceptions=True))[0]
+            assert send_outcome is send_error
+            assert len(send_on_error_calls) == 1
+            assert 'orders' not in client.subscriptions
+            assert 'ack-send' not in client.futures
+        finally:
+            await owner.close()
+
+        # 3. Cancellation during ACK wait rolls back subscription and cleans ack_future
+        owner = Exchange({'enableRateLimit': False})
+        client = create_client(hashes=['orders'])
+        client.connected.resolve(client.url)
+        owner.clients[client.url] = client
+        sent_ack = asyncio.Event()
+
+        async def send_without_ack(message):
+            sent_ack.set()
+
+        client.send = send_without_ack
+        startup = asyncio.create_task(owner.start_subscription(client.url, {'op': 'subscribe', 'id': 'ack-cancel'}, ['orders'], {'id': 'ack-cancel'}, 'ack-cancel'))
+        try:
+            await asyncio.wait_for(sent_ack.wait(), 1)
+            await client.close()
+            outcome = (await asyncio.gather(startup, return_exceptions=True))[0]
+            assert isinstance(outcome, NetworkError)
+            assert 'orders' not in client.subscriptions
+            assert 'ack-cancel' not in client.futures
+            assert not client.pending_subscription_tasks
+        finally:
+            await owner.close()
+
+        # 4. start_subscription pops client.rejections so errors do not stick
+        owner = Exchange({'enableRateLimit': False})
+        client = create_client(hashes=['orders'])
+        client.connected.resolve(client.url)
+        owner.clients[client.url] = client
+        sticky_error = ExchangeError('rejected before start')
+        client.rejections['orders'] = sticky_error
+        try:
+            failed = False
+            try:
+                await owner.start_subscription(client.url, None, ['orders'])
+            except ExchangeError as caught:
+                assert caught is sticky_error
+                failed = True
+            assert failed
+            assert 'orders' not in client.rejections
+            await owner.start_subscription(client.url, None, ['orders'])
+        finally:
+            await owner.close()
+
+        await asyncio.sleep(0)
+        assert not unhandled, unhandled
+    finally:
+        loop.set_exception_handler(previous_handler)
+
+
+async def test_bybit_private_stream_ack_and_rejection():
+    owner = ccxtpro.bybit({'newUpdates': True, 'enableRateLimit': False})
+    owner.markets = {}
+    url = 'wss://example.invalid/private'
+
+    async def authenticate(*args, **kwargs):
+        return None
+
+    async def market_url(*args, **kwargs):
+        return url
+
+    owner.authenticate = authenticate
+    owner.get_url_by_market_type = market_url
+    owner.get_private_type = lambda _url: 'unified'
+    client = owner.client(url)
+    client.connected.resolve(url)
+    sent = []
+    sent_event = asyncio.Event()
+
+    async def send(message):
+        sent.append(message)
+        sent_event.set()
+
+    client.send = send
+    try:
+        # 1. Parallel start_orders wait for shared ACK
+        first = asyncio.create_task(owner.start_orders())
+        second = asyncio.create_task(owner.start_orders())
+        await asyncio.wait_for(sent_event.wait(), 1)
+        await asyncio.sleep(0)
+        assert len(sent) == 1
+        assert not first.done()
+        assert not second.done()
+        req_id = str(sent[0]['req_id'])
+        owner.handle_message(client, {'op': 'subscribe', 'success': True, 'req_id': req_id})
+        await asyncio.wait_for(asyncio.gather(first, second), 1)
+        assert req_id not in client.futures
+        # Idempotent repeated start_orders
+        await asyncio.wait_for(owner.start_orders(), 1)
+        assert len(sent) == 1
+
+        # 2. Rejected subscribe ACK raises ExchangeError, preserves socket, rolls back and clears rejections
+        sent_event.clear()
+        rejected_task = asyncio.create_task(owner.start_my_trades())
+        await asyncio.wait_for(sent_event.wait(), 1)
+        await asyncio.sleep(0)
+        rejected_req_id = str(sent[-1]['req_id'])
+        owner.handle_message(client, {
+            'op': 'subscribe',
+            'success': False,
+            'req_id': rejected_req_id,
+            'ret_msg': 'invalid topic',
+        })
+        outcome = (await asyncio.gather(rejected_task, return_exceptions=True))[0]
+        assert isinstance(outcome, ExchangeError), type(outcome)
+        assert not client.retired
+        assert owner.clients.get(url) is client
+        assert 'myTrades' not in client.subscriptions
+        assert 'myTrades' not in client.rejections
+        assert rejected_req_id not in client.futures
+
+        # Subsequent retry on the same live socket succeeds
+        sent_event.clear()
+        retry_task = asyncio.create_task(owner.start_my_trades())
+        await asyncio.wait_for(sent_event.wait(), 1)
+        retry_req_id = str(sent[-1]['req_id'])
+        owner.handle_message(client, {'op': 'subscribe', 'success': True, 'req_id': retry_req_id})
+        await asyncio.wait_for(retry_task, 1)
+        assert 'myTrades' in client.subscriptions
+    finally:
+        await owner.close()
+
+    # 3. Synchronous exchange raises NotSupported (not AttributeError)
+    sync_exchange = ccxt.bybit()
+    for method_name in ('start_orders', 'start_my_trades', 'start_positions'):
+        raised_not_supported = False
+        try:
+            getattr(sync_exchange, method_name)()
+        except NotSupported:
+            raised_not_supported = True
+        assert raised_not_supported, method_name
+
+
+if __name__ == '__main__':
+    asyncio.run(test_message_queue())
+    asyncio.run(test_private_stream_batches())
+    asyncio.run(test_message_queue_lifecycle())
+    asyncio.run(test_bingx_private_batches())
+    asyncio.run(test_bingx_private_batches(str))
+    asyncio.run(test_private_stream_start())
+    asyncio.run(test_subscription_start_lifecycle())
+    asyncio.run(test_startup_task_cancelled_before_send_step())
+    asyncio.run(test_subscription_error_handling_and_rollback())
+    asyncio.run(test_bybit_private_stream_ack_and_rejection())
